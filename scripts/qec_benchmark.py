@@ -35,22 +35,15 @@ from Main import choose_device
 
 
 def _make_bposd_decoder(H, p, osd_order=7, max_iter=50):
-    """Build a BP-OSD decoder using ldpc (supports both ldpc v2 and v1 APIs)."""
+    """Build a BP-OSD decoder using ldpc (compatible with ldpc v3, v2, and v1 APIs)."""
+    H_u8 = H.astype(np.uint8)
     try:
         from ldpc import BpOsdDecoder
-        return BpOsdDecoder(
-            H.astype(np.uint8),
-            error_rate=float(p),
-            bp_method='product_sum',
-            max_iter=int(max_iter),
-            osd_method='osd_cs',
-            osd_order=int(osd_order),
-        )
     except ImportError:
         try:
             from ldpc import bposd_decoder
             return bposd_decoder(
-                H.astype(np.uint8),
+                H_u8,
                 error_rate=float(p),
                 bp_method='ps',
                 max_iter=int(max_iter),
@@ -61,6 +54,35 @@ def _make_bposd_decoder(H, p, osd_order=7, max_iter=50):
             raise ImportError(
                 "Chưa cài gói 'ldpc' cho baseline BP-OSD. Cài bằng: pip install ldpc"
             ) from exc
+
+    # Try ldpc v3 signatures first, then fall back to ldpc v2
+    candidates = [
+        dict(channel_probs=float(p), check_update='ProductSum', max_iterations=int(max_iter),
+             osd_method='OSD_CS', osd_order=int(osd_order)),
+        dict(channel_probs=float(p), check_update='ProductSum', max_iterations=int(max_iter),
+             osd_order=int(osd_order)),
+        dict(channel_probs=float(p), check_update='ProductSum', max_iterations=int(max_iter)),
+        dict(error_rate=float(p), bp_method='product_sum', max_iter=int(max_iter),
+             osd_method='osd_cs', osd_order=int(osd_order)),
+    ]
+    last_error = None
+    for kwargs in candidates:
+        try:
+            return BpOsdDecoder(H_u8, **kwargs)
+        except (TypeError, ValueError) as exc:
+            last_error = exc
+    raise last_error
+
+
+def _decode_bposd_batch(decoder, syndrome, n_bits):
+    """Decode a batch of syndromes with BP-OSD (uses batch_decode on ldpc v3 when available)."""
+    if hasattr(decoder, 'batch_decode'):
+        return np.asarray(decoder.batch_decode(syndrome.astype(np.uint8)), dtype=np.uint8)
+    prediction = np.zeros((len(syndrome), n_bits), dtype=np.uint8)
+    for row_idx in range(len(syndrome)):
+        if syndrome[row_idx].any():
+            prediction[row_idx] = np.asarray(decoder.decode(syndrome[row_idx]), dtype=np.uint8)
+    return prediction
 
 
 def _has_ldpc():
@@ -347,10 +369,7 @@ def evaluate(args):
                     prediction = matching.decode_batch(syndrome).astype(np.uint8)
                 elif label == 'BP_OSD':
                     decoder = _make_bposd_decoder(H, p_eff, osd_order=args.osd_order)
-                    prediction = np.zeros_like(noise, dtype=np.uint8)
-                    for row_idx in range(len(syndrome)):
-                        if syndrome[row_idx].any():
-                            prediction[row_idx] = decoder.decode(syndrome[row_idx]).astype(np.uint8)
+                    prediction = _decode_bposd_batch(decoder, syndrome, H.shape[1])
                 else:
                     pieces = []
                     model = models[label]
@@ -626,7 +645,7 @@ def verify(args):
         if _has_ldpc() and H.shape[1] <= 36:
             dec = _make_bposd_decoder(H, 0.05)
             syn = (noise @ H.T) % 2
-            pred = np.array([dec.decode(s).astype(np.uint8) if s.any() else np.zeros(H.shape[1], dtype=np.uint8) for s in syn])
+            pred = _decode_bposd_batch(dec, syn, H.shape[1])
             assert not outcomes(noise, pred, H, L)['recovery_bad'].any(), f'BP-OSD lỗi trên {family}({param})'
 
     H, L = (a.astype(np.uint8) for a in Get_toric_Code(4))
