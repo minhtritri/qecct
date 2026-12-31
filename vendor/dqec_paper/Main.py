@@ -302,13 +302,22 @@ def main(args):
     args.code.pc_matrix = args.code.pc_matrix.to(device) 
     code = args.code
     assert 0 < args.repetitions 
-    if args.repetitions > 1:
-        from Model_T_measurements import ECC_Transformer
+    if args.architecture in ('rnn', 'gnn'):
+        if args.repetitions > 1:
+            raise SystemExit('Decoder RNN/GNN hiện hỗ trợ một vòng syndrome lý tưởng (--repetitions 1).')
+        if args.architecture == 'rnn':
+            from Model_RNN import ECC_RNN
+            model = ECC_RNN(args, dropout=0)
+        else:
+            from Model_GNN import ECC_GNN
+            model = ECC_GNN(args)
     else:
-        from Model import ECC_Transformer
-
-    #################################
-    model = ECC_Transformer(args, dropout=0).to(device)
+        if args.repetitions > 1:
+            from Model_T_measurements import ECC_Transformer
+        else:
+            from Model import ECC_Transformer
+        model = ECC_Transformer(args, dropout=0)
+    model = model.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
@@ -319,7 +328,7 @@ def main(args):
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True)
         saved_args = checkpoint.get('args', {})
         required_match = (
-            'steps', 'steps_per_epoch', 'batch_size', 'code_type', 'code_L',
+            'architecture', 'steps', 'steps_per_epoch', 'batch_size', 'code_type', 'code_L',
             'noise_type', 'repetitions', 'N_dec', 'd_model', 'h', 'lr',
             'lambda_loss_ber', 'lambda_loss_ler', 'lambda_loss_n_pred',
             'no_g', 'no_mask',
@@ -349,10 +358,21 @@ def main(args):
         )
     
     logging.info(f'Ma trận kiểm tra có kích thước {code.pc_matrix.shape}')
-    logging.info(
-        f'Kiến trúc QECCT: {args.N_dec} tầng attention, chiều ẩn {args.d_model}, '
-        f'{args.h} đầu attention.'
-    )
+    if args.architecture == 'rnn':
+        logging.info(
+            f'Kiến trúc GRU-RNN: {args.N_dec} tầng hồi tiếp, '
+            f'chiều ẩn {args.d_model}; thứ tự chuỗi là qubit rồi syndrome.'
+        )
+    elif args.architecture == 'gnn':
+        logging.info(
+            f'Kiến trúc GNN message-passing: {args.N_dec} tầng, '
+            f'chiều ẩn {args.d_model}; cạnh lấy từ ma trận parity-check.'
+        )
+    else:
+        logging.info(
+            f'Kiến trúc QECCT Transformer: {args.N_dec} tầng attention, '
+            f'chiều ẩn {args.d_model}, {args.h} đầu attention.'
+        )
     logging.info(f'Số tham số của mô hình: {np.sum([np.prod(p.shape) for p in model.parameters()])}')
     physical_label_count = code.pc_matrix.shape[1]
     logical_label_count = code.logic_matrix.shape[0]
@@ -374,14 +394,27 @@ def main(args):
     ###
     ps_train = ps_test
 
+    train_generator = torch.Generator()
     train_dataloader = DataLoader(
         QECC_Dataset(code, ps_train, len=args.batch_size * args.steps_per_epoch, args=args),
         batch_size=int(args.batch_size), shuffle=True, num_workers=args.workers,
-        persistent_workers=args.workers > 0)
+        generator=train_generator, persistent_workers=False)
     test_dataloader_list = [DataLoader(QECC_Dataset(code, [ps_test[ii]], len=args.eval_samples,args=args),
                                        batch_size=int(args.test_batch_size), shuffle=False, num_workers=0) for ii in range(len(ps_test))]
     #################################
     history_path = os.path.join(args.path, 'training_history.csv')
+    if args.resume and os.path.exists(history_path):
+        # Nếu bị đóng giữa ghi CSV và checkpoint, bỏ các dòng chưa được checkpoint xác nhận.
+        with open(history_path, newline='', encoding='utf-8') as history_file:
+            reader = csv.DictReader(history_file)
+            columns = reader.fieldnames
+            kept = {int(row['vong']): row for row in reader
+                    if int(row['buoc_cap_nhat']) <= global_step}
+        with open(history_path + '.tmp', 'w', newline='', encoding='utf-8') as history_file:
+            writer = csv.DictWriter(history_file, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(kept[key] for key in sorted(kept))
+        os.replace(history_path + '.tmp', history_path)
     if not args.resume or not os.path.exists(history_path):
         with open(history_path, 'w', newline='', encoding='utf-8') as history_file:
             csv.writer(history_file).writerow([
@@ -389,15 +422,21 @@ def main(args):
                 'validation_mean_LER'
             ])
     for epoch in range(start_epoch, args.epochs + 1):
+        if args.stop_file and os.path.exists(args.stop_file):
+            logging.info('Đã nhận yêu cầu tạm dừng; checkpoint đã lưu có thể resume.')
+            raise SystemExit(75)
         steps_this_epoch = min(args.steps_per_epoch, args.steps - global_step)
         if steps_this_epoch <= 0:
             break
+        # Mỗi epoch có stream riêng; resume không lặp lại stream dữ liệu epoch đầu.
+        epoch_seed = args.seed * 1000003 + epoch
+        random.seed(epoch_seed)
+        np.random.seed(epoch_seed % (2**32))
+        train_generator.manual_seed(epoch_seed)
         loss, ber, ler = train(model, device, train_dataloader, optimizer,
                                epoch, LR=scheduler.get_last_lr()[0], max_batches=steps_this_epoch)
         global_step += steps_this_epoch
         scheduler.step()
-        save_checkpoint(os.path.join(args.path, 'last_checkpoint.pt'), model,
-                        optimizer, scheduler, epoch, global_step, None, args)
         validation_mean_ler = ''
         if epoch % args.eval_every_epochs == 0 or epoch in [1, args.epochs]:
             _, validation_lers = run_fixed_validation(
@@ -415,6 +454,12 @@ def main(args):
             csv.writer(history_file).writerow([
                 epoch, global_step, loss, ber, ler, validation_mean_ler
             ])
+        save_checkpoint(os.path.join(args.path, 'last_checkpoint.pt'), model,
+                        optimizer, scheduler, epoch, global_step,
+                        validation_mean_ler if validation_mean_ler != '' else None, args)
+        if args.stop_file and os.path.exists(args.stop_file):
+            logging.info(f'Đã tạm dừng an toàn sau vòng {epoch}; resume bằng last_checkpoint.pt.')
+            raise SystemExit(75)
     ###
     best_checkpoint = torch.load(os.path.join(args.path, 'best_checkpoint.pt'),
                                  map_location=device, weights_only=True)
@@ -440,7 +485,7 @@ def main(args):
 ##################################################################################################################
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Huấn luyện QECCT theo paper trên CPU, CUDA hoặc Apple MPS.')
+    parser = argparse.ArgumentParser(description='Huấn luyện decoder QEC trên CPU, CUDA hoặc Apple MPS.')
     parser.add_argument('--steps', type=int, default=100000, help='tổng số batch cập nhật; mặc định 100.000 bước để bắt đầu')
     parser.add_argument('--steps-per-epoch', type=int, default=5000, help='số batch trong mỗi vòng')
     parser.add_argument('--epochs', type=int, default=None, help='nếu đặt, ghi đè ngân sách --steps bằng epochs × steps-per-epoch')
@@ -453,21 +498,29 @@ if __name__ == '__main__':
                         help='thư mục kết quả; nếu bỏ trống sẽ tạo thư mục có dấu thời gian')
     parser.add_argument('--resume', type=str, default=None,
                         help='tiếp tục từ last_checkpoint.pt đã lưu')
+    parser.add_argument('--stop-file', type=str, default=None,
+                        help='nếu tệp này xuất hiện, lưu xong epoch rồi tạm dừng với mã 75')
     parser.add_argument('--lr', type=float, default=5e-4)
     parser.add_argument('--batch_size', type=int, default=128)
     parser.add_argument('--test_batch_size', type=int, default=512)
     parser.add_argument('--seed', type=int, default=42)
 
+    # Kiến trúc giải mã
+    parser.add_argument('--architecture', choices=['transformer', 'rnn', 'gnn'], default='transformer',
+                        help='kiến trúc giải mã; rnn dùng GRU, gnn truyền thông điệp trên đồ thị')
+
     # Code args
-    parser.add_argument('--code_type', type=str, default='toric',choices=['toric'])
-    parser.add_argument('--code_L', type=int, default=4,help='Lattice length')
+    parser.add_argument('--code_type', type=str, default='toric', choices=list(CODE_FAMILIES),
+                        help='Họ mã stabilizer: toric, surface (rotated), color (6.6.6), bb (qLDPC)')
+    parser.add_argument('--code_L', type=int, default=4,
+                        help='Kích thước mã: L cho toric, distance d lẻ cho surface/color, block length n cho bb (18,36,72,90,108,144)')
     parser.add_argument('--repetitions', type=int, default=1,help='Number of faulty repetitions. <=1 is equivalent to none.')
     parser.add_argument('--noise_type', type=str,default='independent', choices=['independent','depolarization'],help='Noise model')
 
     # model args
-    parser.add_argument('--N_dec', type=int, default=6,help='Number of QECCT self-attention modules')
-    parser.add_argument('--d_model', type=int, default=128,help='QECCT dimension')
-    parser.add_argument('--h', type=int, default=16,help='Number of heads')
+    parser.add_argument('--N_dec', type=int, default=6,help='số tầng của kiến trúc giải mã')
+    parser.add_argument('--d_model', type=int, default=128,help='chiều ẩn của mô hình')
+    parser.add_argument('--h', type=int, default=16,help='số đầu attention, chỉ dùng cho Transformer')
 
     # qecc args
     parser.add_argument('--lambda_loss_ber', type=float, default=0.5,help='BER loss regularization')
@@ -497,11 +550,13 @@ if __name__ == '__main__':
     class Code():
         pass
     code = Code()
-    H,Lx = eval(f'Get_{args.code_type}_Code')(args.code_L,full_H=args.noise_type == 'depolarization')
-    code.logic_matrix = torch.from_numpy(Lx).long()
-    code.pc_matrix = torch.from_numpy(H).long()
+    H, Lx = get_stabilizer_code(
+        args.code_type, args.code_L, full_H=(args.noise_type == 'depolarization')
+    )
+    code.logic_matrix = torch.from_numpy(np.asarray(Lx)).long()
+    code.pc_matrix = torch.from_numpy(np.asarray(H)).long()
     code.n = code.pc_matrix.shape[1]
-    code.k = code.n - code.pc_matrix.shape[0]
+    code.k = int(code.logic_matrix.shape[0])
     code.code_type = args.code_type
     args.code = code
     ####################################################################
@@ -514,8 +569,11 @@ if __name__ == '__main__':
             parser.error('--output-dir phải là thư mục chứa checkpoint khi dùng --resume')
         model_dir = resume_dir
     else:
+        experiment_root = 'Final_Results_QECCT'
+        if args.architecture in ('rnn', 'gnn'):
+            experiment_root = os.path.join(experiment_root, args.architecture)
         model_dir = args.output_dir or os.path.join(
-            'Final_Results_QECCT', args.code_type,
+            experiment_root, args.code_type,
             'Code_L_' + str(args.code_L),
             f'noise_model_{args.noise_type}',
             f'repetition_{args.repetitions}',
@@ -529,7 +587,7 @@ if __name__ == '__main__':
                         handlers=handlers)
     logging.info(f"Thư mục lưu model và log: {model_dir}")
     logging.info(
-        f"Thiết lập: code={args.code_type}, L={args.code_L}, noise={args.noise_type}, "
+        f"Thiết lập: model={args.architecture}, code={args.code_type}, L={args.code_L}, noise={args.noise_type}, "
         f"repetitions={args.repetitions}, steps={args.steps}, batch={args.batch_size}, "
         f"seed={args.seed}, worker CPU={args.workers}"
     )
@@ -537,8 +595,12 @@ if __name__ == '__main__':
         json.dump({
             'device_requested': args.device,
             'device_used': str(choose_device(args.device)),
-            'paper': 'Deep Quantum Error Correction (AAAI 2024), QECCT',
-            'source': 'https://github.com/yoniLc/DQEC',
+            'paper': ('Deep Quantum Error Correction (AAAI 2024), QECCT'
+                      if args.architecture == 'transformer'
+                      else 'Baseline kiến trúc do project triển khai để so sánh'),
+            'source': ('https://github.com/yoniLc/DQEC'
+                       if args.architecture == 'transformer'
+                       else 'Model_RNN.py hoặc Model_GNN.py trong project'),
             'code': args.code_type,
             'code_L': args.code_L,
             'physical_error_bits_per_record': int(code.n),
@@ -549,10 +611,14 @@ if __name__ == '__main__':
             'batch_size': args.batch_size,
             'generated_training_samples_upper_bound': args.steps * args.batch_size,
             'data_storage': 'generated on the fly; not saved as a fixed dataset',
+            'architecture': args.architecture,
+            'recurrent_cell': 'GRU' if args.architecture == 'rnn' else None,
+            'graph_message_passing': args.architecture == 'gnn',
             'model_layers': args.N_dec,
             'model_dimension': args.d_model,
-            'attention_heads': args.h,
+            'attention_heads': args.h if args.architecture == 'transformer' else None,
             'seed': args.seed,
+            'training_stream': 'independent deterministic seed per epoch; workers recreated per epoch',
         }, config_file, ensure_ascii=False, indent=2)
 
     main(args)

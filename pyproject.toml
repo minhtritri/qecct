@@ -11,7 +11,8 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-ml = ["torch>=2.2", "numpy>=1.26", "scipy>=1.11"]
+ml = ["torch>=2.2", "numpy>=1.26", "scipy>=1.11", "pymatching>=2.2", "matplotlib>=3.8"]
+bposd = ["ldpc>=2.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
