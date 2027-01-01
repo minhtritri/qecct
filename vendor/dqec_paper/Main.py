@@ -149,7 +149,9 @@ def train(model, device, train_loader, optimizer, epoch, LR, max_batches=None):
         syndrome = syndrome.to(device)
         z_pred = model(magnitude.to(device), syndrome)
         loss1,loss2 = model.loss(-z_pred, z.to(device))
-        loss3 = torch.nn.functional.binary_cross_entropy_with_logits((diff_GF2_mul(logic_matrix,bin_fun(-z_pred))),logical_flipped(logic_matrix, z.to(device)))
+        # z_pred > 0 tương ứng bit lỗi = 1 (vì loss1 huấn luyện -z_pred theo 1 - z).
+        # Dùng bin_fun(z_pred) để diff_GF2_mul đúng với cả toán tử logic có trọng số lẻ (Surface/Color).
+        loss3 = torch.nn.functional.binary_cross_entropy_with_logits((diff_GF2_mul(logic_matrix,bin_fun(z_pred))),logical_flipped(logic_matrix, z.to(device)))
         loss = args.lambda_loss_ber*loss1+args.lambda_loss_n_pred*loss2+args.lambda_loss_ler*loss3
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
